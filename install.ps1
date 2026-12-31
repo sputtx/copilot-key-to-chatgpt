@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Compiles and installs CopilotToChatGPT locally for the current Windows user (no admin rights required).
 .PARAMETER CloseToTray
@@ -48,7 +48,7 @@ Get-Process -Name 'CopilotToChatGPT' -ErrorAction SilentlyContinue | Stop-Proces
 Start-Sleep -Milliseconds 300
 
 Write-Host "Compiling CopilotToChatGPT.exe locally..." -ForegroundColor Cyan
-& $csc /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll /out:$targetExe $sourceFile
+& $csc /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll /reference:System.Xml.dll /out:$targetExe $sourceFile
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE."
 }

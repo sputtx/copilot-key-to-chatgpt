@@ -1,5 +1,5 @@
 // CopilotToChatGPT — Remap the Windows 11 Copilot key (Win+Shift+F23) to toggle the OpenAI ChatGPT desktop app.
-// Automatically detects the Microsoft Store / MSIX package and supports optional custom AUMID or close-to-tray mode.
+// Automatically detects OpenAI's Microsoft Store / MSIX package via AppxManifest.xml (handles both OpenAI.ChatGPT-Desktop_* and OpenAI.Codex_*).
 // Compiles natively with Windows' built-in .NET Framework csc.exe (zero external dependencies).
 // License: MIT
 
@@ -11,6 +11,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Xml;
+using Microsoft.Win32;
 
 namespace CopilotToChatGPT
 {
@@ -21,20 +23,28 @@ namespace CopilotToChatGPT
         private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
-        private const int VK_F23 = 0x86; // Standard hardware keycode sent by the Windows 11 Copilot key (LWin+LShift+F23)
-        private const uint LLKHF_INJECTED = 0x10;
+        private const int VK_F23 = 0x86;
         private const int WM_TOGGLE_APP = 0x8001;
+        private const int WM_REHOOK = 0x8002;
         private const uint WM_CLOSE = 0x0010;
 
-        private const int SW_SHOW = 5;
+        private const int SW_SHOWMAXIMIZED = 3;
         private const int SW_MINIMIZE = 6;
         private const int SW_RESTORE = 9;
+        private const uint WPF_RESTORETOMAXIMIZED = 0x0002;
+        private const uint GA_ROOTOWNER = 3;
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_MAXIMIZEBOX = 0x00010000;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
 
         private static IntPtr _hookId = IntPtr.Zero;
         private static LowLevelKeyboardProc _hookProc;
         private static MessageWindow _msgWindow;
         private static bool _f23Down = false;
         private static int _lastTriggerTick = 0;
+        private static int _toggleInFlight = 0;
         private static bool _closeToTray = false;
         private static string _customAumid = null;
 
@@ -76,7 +86,8 @@ namespace CopilotToChatGPT
 
                 _msgWindow = new MessageWindow();
                 _hookProc = HookCallback;
-                _hookId = SetHook(_hookProc);
+                InstallHook();
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
                 try
                 {
@@ -84,12 +95,46 @@ namespace CopilotToChatGPT
                 }
                 finally
                 {
+                    SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                     if (_hookId != IntPtr.Zero)
                     {
                         UnhookWindowsHookEx(_hookId);
                     }
                     _msgWindow.DestroyHandle();
                 }
+            }
+        }
+
+        private static void InstallHook()
+        {
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, GetModuleHandle(curModule.ModuleName), 0);
+            }
+        }
+
+        private static void ReinstallHook()
+        {
+            try
+            {
+                if (_hookId != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(_hookId);
+                    _hookId = IntPtr.Zero;
+                }
+                _f23Down = false;
+                Interlocked.Exchange(ref _toggleInFlight, 0);
+                InstallHook();
+            }
+            catch { }
+        }
+
+        private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume && _msgWindow != null && _msgWindow.Handle != IntPtr.Zero)
+            {
+                PostMessage(_msgWindow.Handle, WM_REHOOK, IntPtr.Zero, IntPtr.Zero);
             }
         }
 
@@ -104,19 +149,29 @@ namespace CopilotToChatGPT
             {
                 if (m.Msg == WM_TOGGLE_APP)
                 {
-                    ToggleChatGPT();
+                    if (Interlocked.CompareExchange(ref _toggleInFlight, 1, 0) == 0)
+                    {
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            try
+                            {
+                                Thread.Sleep(30);
+                                ToggleChatGPT();
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref _toggleInFlight, 0);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if (m.Msg == WM_REHOOK)
+                {
+                    ReinstallHook();
                     return;
                 }
                 base.WndProc(ref m);
-            }
-        }
-
-        private static IntPtr SetHook(LowLevelKeyboardProc proc)
-        {
-            using (Process curProcess = Process.GetCurrentProcess())
-            using (ProcessModule curModule = curProcess.MainModule)
-            {
-                return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
             }
         }
 
@@ -125,13 +180,15 @@ namespace CopilotToChatGPT
             if (nCode >= 0)
             {
                 KBDLLHOOKSTRUCT kbd = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-                if (kbd.vkCode == VK_F23 && (kbd.flags & LLKHF_INJECTED) == 0)
+                if (kbd.vkCode == VK_F23)
                 {
                     int msg = wParam.ToInt32();
                     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                     {
                         int now = Environment.TickCount;
-                        if (!_f23Down && unchecked(now - _lastTriggerTick) > 250)
+                        int elapsed = unchecked(now - _lastTriggerTick);
+                        if (_f23Down && elapsed > 800) _f23Down = false;
+                        if (!_f23Down && elapsed > 280)
                         {
                             _f23Down = true;
                             _lastTriggerTick = now;
@@ -149,54 +206,73 @@ namespace CopilotToChatGPT
             return CallNextHookEx(_hookId, nCode, wParam, lParam);
         }
 
+        private static IntPtr GetRootForegroundWindow()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr root = GetAncestor(fg, GA_ROOTOWNER);
+            return root != IntPtr.Zero ? root : fg;
+        }
+
+        private static bool IsResizableMainWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
+            return (GetWindowLong(hWnd, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)) != 0;
+        }
+
         private static void ToggleChatGPT()
         {
             try
             {
                 HashSet<uint> appPids = GetTargetProcessIds();
-                IntPtr appHwnd = FindMainWindow(appPids);
+                IntPtr targetHwnd = FindMainWindow(appPids);
 
-                if (appHwnd == IntPtr.Zero)
+                if (targetHwnd == IntPtr.Zero)
                 {
                     LaunchChatGPT();
                     return;
                 }
 
-                bool isMinimized = IsIconic(appHwnd);
-                IntPtr fgHwnd = GetForegroundWindow();
+                // Always restore the main ChatGPT window if minimized (even if the Alt+Space Companion bar currently holds focus!)
+                if (IsIconic(targetHwnd))
+                {
+                    BringWindowToForeground(targetHwnd, true);
+                    return;
+                }
+
+                IntPtr fgHwnd = GetRootForegroundWindow();
                 uint fgPid = 0;
                 if (fgHwnd != IntPtr.Zero)
                 {
                     GetWindowThreadProcessId(fgHwnd, out fgPid);
                 }
 
-                bool isForeground = (fgHwnd == appHwnd) || (fgPid != 0 && appPids.Contains(fgPid));
+                bool isForeground = fgHwnd != IntPtr.Zero && fgPid != 0 && appPids.Contains(fgPid) &&
+                                    IsWindowVisible(fgHwnd) && !IsIconic(fgHwnd);
 
-                if (!isMinimized && isForeground)
+                if (isForeground)
                 {
+                    IntPtr toDismiss = IsResizableMainWindow(fgHwnd) ? fgHwnd : targetHwnd;
                     if (_closeToTray)
                     {
-                        PostMessage(appHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        PostMessage(toDismiss, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                     }
                     else
                     {
-                        ShowWindow(appHwnd, SW_MINIMIZE);
+                        ShowWindowAsync(toDismiss, SW_MINIMIZE);
                     }
                 }
                 else
                 {
-                    BringWindowToForeground(appHwnd, isMinimized);
+                    BringWindowToForeground(targetHwnd, false);
                 }
             }
-            catch
-            {
-                // Ignore transient errors in background hook handler
-            }
+            catch { }
         }
 
         private static void LaunchChatGPT()
         {
-            // 1. Explicit AUMID detected at install time
             if (!string.IsNullOrEmpty(_customAumid))
             {
                 LaunchViaAppsFolder(_customAumid);
@@ -204,8 +280,6 @@ namespace CopilotToChatGPT
             }
 
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-
-            // 2. App Execution Alias if registered
             string aliasExe = Path.Combine(localAppData, @"Microsoft\WindowsApps\ChatGPT.exe");
             if (File.Exists(aliasExe))
             {
@@ -213,25 +287,83 @@ namespace CopilotToChatGPT
                 return;
             }
 
-            // 3. Dynamically discover OpenAI ChatGPT MSIX Package Family Name
-            string packagesDir = Path.Combine(localAppData, "Packages");
-            if (Directory.Exists(packagesDir))
+            string resolvedAumid = ResolveChatGptMsixAumid();
+            if (!string.IsNullOrEmpty(resolvedAumid))
             {
-                string[] patterns = new[] { "OpenAI.ChatGPT-Desktop_*", "OpenAI.ChatGPT_*" };
-                foreach (string pattern in patterns)
+                LaunchViaAppsFolder(resolvedAumid);
+                return;
+            }
+
+            LaunchViaAppsFolder(DefaultChatGptAumid);
+        }
+
+        private static string ResolveChatGptMsixAumid()
+        {
+            try
+            {
+                using (RegistryKey repo = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages", false))
                 {
-                    string[] pkgs = Directory.GetDirectories(packagesDir, pattern);
-                    if (pkgs.Length > 0)
+                    if (repo != null)
                     {
-                        string pfn = Path.GetFileName(pkgs[0]);
-                        LaunchViaAppsFolder(pfn + "!App");
-                        return;
+                        string[] prefixes = new[] { "OpenAI.ChatGPT-Desktop_", "OpenAI.ChatGPT_", "OpenAI.Codex_" };
+                        foreach (string pref in prefixes)
+                        {
+                            foreach (string pkgFull in repo.GetSubKeyNames())
+                            {
+                                if (!pkgFull.StartsWith(pref, StringComparison.OrdinalIgnoreCase)) continue;
+                                string[] parts = pkgFull.Split('_');
+                                if (parts.Length < 2) continue;
+                                string pfn = parts[0] + "_" + parts[parts.Length - 1];
+
+                                using (RegistryKey pkgKey = repo.OpenSubKey(pkgFull, false))
+                                {
+                                    if (pkgKey == null) continue;
+                                    string root = pkgKey.GetValue("PackageRootFolder") as string;
+                                    if (!string.IsNullOrEmpty(root))
+                                    {
+                                        string mf = Path.Combine(root, "AppxManifest.xml");
+                                        if (File.Exists(mf))
+                                        {
+                                            XmlDocument doc = new XmlDocument();
+                                            doc.XmlResolver = null;
+                                            using (FileStream fs = new FileStream(mf, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                                            {
+                                                doc.Load(fs);
+                                            }
+                                            foreach (XmlNode node in doc.GetElementsByTagName("Application"))
+                                            {
+                                                if (node.Attributes == null || node.Attributes["Id"] == null) continue;
+                                                XmlAttribute exeAttr = node.Attributes["Executable"];
+                                                if (exeAttr != null && !string.IsNullOrEmpty(exeAttr.Value))
+                                                {
+                                                    string exeFile = Path.GetFileName(exeAttr.Value.Replace('/', '\\'));
+                                                    if (string.Equals(exeFile, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase))
+                                                    {
+                                                        return pfn + "!" + node.Attributes["Id"].Value;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+            catch { }
 
-            // 4. Fallback to standard Microsoft Store AppUserModelId
-            LaunchViaAppsFolder(DefaultChatGptAumid);
+            string packagesDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Packages");
+            if (Directory.Exists(packagesDir))
+            {
+                foreach (string pattern in new[] { "OpenAI.ChatGPT-Desktop_*", "OpenAI.ChatGPT_*" })
+                {
+                    string[] dirs = Directory.GetDirectories(packagesDir, pattern);
+                    if (dirs.Length > 0) return Path.GetFileName(dirs[0]) + "!App";
+                }
+            }
+            return null;
         }
 
         private static void LaunchViaAppsFolder(string aumid)
@@ -240,7 +372,7 @@ namespace CopilotToChatGPT
             {
                 FileName = "explorer.exe",
                 Arguments = @"shell:AppsFolder\" + aumid,
-                UseShellExecute = true
+                UseShellExecute = false
             });
         }
 
@@ -258,28 +390,20 @@ namespace CopilotToChatGPT
 
         private static IntPtr FindMainWindow(HashSet<uint> appPids)
         {
-            if (appPids.Count == 0)
-            {
-                return IntPtr.Zero;
-            }
+            if (appPids.Count == 0) return IntPtr.Zero;
 
-            IntPtr preferred = IntPtr.Zero;
-            IntPtr fallback = IntPtr.Zero;
+            IntPtr bestMain = IntPtr.Zero;
+            int bestScore = -1;
 
             EnumWindows((hWnd, lParam) =>
             {
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                if (!appPids.Contains(pid) || !IsWindowVisible(hWnd))
-                {
-                    return true;
-                }
+                if (!appPids.Contains(pid) || !IsWindowVisible(hWnd)) return true;
 
                 int titleLen = GetWindowTextLength(hWnd);
-                if (titleLen <= 0)
-                {
-                    return true;
-                }
+                if (titleLen <= 0) return true;
+                if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return true;
 
                 var classSb = new StringBuilder(128);
                 GetClassName(hWnd, classSb, classSb.Capacity);
@@ -292,36 +416,52 @@ namespace CopilotToChatGPT
                     return true;
                 }
 
+                int score = 10;
+                // Prefer full main window over floating Alt+Space Companion bar
+                if ((GetWindowLong(hWnd, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)) != 0) score += 40;
+
+                if (!IsIconic(hWnd))
+                {
+                    RECT r;
+                    if (GetWindowRect(hWnd, out r) && (r.Right - r.Left) >= 500 && (r.Bottom - r.Top) >= 360)
+                    {
+                        score += 20;
+                    }
+                }
+                else
+                {
+                    score += 20;
+                }
+
                 var titleSb = new StringBuilder(titleLen + 1);
                 GetWindowText(hWnd, titleSb, titleSb.Capacity);
-                string title = titleSb.ToString();
+                if (titleSb.ToString().IndexOf("ChatGPT", StringComparison.OrdinalIgnoreCase) >= 0) score += 10;
 
-                if (title.IndexOf("ChatGPT", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (score > bestScore)
                 {
-                    preferred = hWnd;
-                    return false;
+                    bestScore = score;
+                    bestMain = hWnd;
                 }
-
-                if (fallback == IntPtr.Zero)
-                {
-                    fallback = hWnd;
-                }
-
                 return true;
             }, IntPtr.Zero);
 
-            return preferred != IntPtr.Zero ? preferred : fallback;
+            return bestMain;
         }
 
         private static void BringWindowToForeground(IntPtr targetHwnd, bool isMinimized)
         {
             if (isMinimized)
             {
-                ShowWindow(targetHwnd, SW_RESTORE);
-            }
-            else
-            {
-                ShowWindow(targetHwnd, SW_SHOW);
+                WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                if (GetWindowPlacement(targetHwnd, ref wp) && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0)
+                {
+                    ShowWindow(targetHwnd, SW_SHOWMAXIMIZED);
+                }
+                else
+                {
+                    ShowWindow(targetHwnd, SW_RESTORE);
+                }
             }
 
             IntPtr fgHwnd = GetForegroundWindow();
@@ -354,80 +494,48 @@ namespace CopilotToChatGPT
             }
         }
 
+        [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public int length, flags, showCmd;
+            public POINT ptMinPosition, ptMaxPosition;
+            public RECT rcNormalPosition;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct KBDLLHOOKSTRUCT
         {
-            public uint vkCode;
-            public uint scanCode;
-            public uint flags;
-            public uint time;
+            public uint vkCode, scanCode, flags, time;
             public IntPtr dwExtraInfo;
         }
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr GetModuleHandle(string lpModuleName);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsWindowVisible(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsIconic(IntPtr hWnd);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowTextLength(IntPtr hWnd);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool BringWindowToTop(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-        [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        [DllImport("user32.dll", SetLastError = true)] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     }
 }

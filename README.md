@@ -1,9 +1,11 @@
-# Copilot Key to ChatGPT (Windows 11)
+﻿# Copilot Key to ChatGPT (Windows 11)
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D6?logo=windows11&logoColor=white)](https://github.com/sputtx/copilot-key-to-chatgpt)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](https://github.com/sputtx/copilot-key-to-chatgpt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+
+> **Looking for an all-in-one System Tray switcher?** Check out **[copilot-key-to-ai](https://github.com/sputtx/copilot-key-to-ai)** to switch between Gemini, ChatGPT, Claude, Antigravity, Perplexity, Cursor, LM Studio, Grok, or any custom .exe/URL with one click!
 Remap the dedicated **Copilot key** on Windows 11 laptops (usually next to `Alt Gr` / `Right Alt`) into an instant toggle for the **OpenAI ChatGPT desktop app**.
 
 - **ChatGPT closed, minimized, or behind another window** → Opens or restores and focuses ChatGPT immediately (ready to type).
@@ -75,6 +77,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 | Target App | Repository |
 | --- | --- |
+| **All-in-One Tray Switcher** | **[copilot-key-to-ai](https://github.com/sputtx/copilot-key-to-ai)** |
 | **Google Gemini** | [copilot-key-to-gemini](https://github.com/sputtx/copilot-key-to-gemini) |
 | **Google Antigravity** | [copilot-key-to-antigravity](https://github.com/sputtx/copilot-key-to-antigravity) |
 | **Anthropic Claude** | [copilot-key-to-claude](https://github.com/sputtx/copilot-key-to-claude) |
